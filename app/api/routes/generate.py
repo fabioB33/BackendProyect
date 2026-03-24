@@ -1,7 +1,8 @@
 import uuid
 from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.api.deps import get_current_user
 from app.db.session import get_db
@@ -31,23 +32,31 @@ from app.core.plans import (
     validar_limite_mensual,
 )
 from app.core.templates import TEMPLATES
+from app.core.security import security_service
 
 router = APIRouter(prefix="/generate", tags=["generate"])
 
 
 def _incrementar_uso(user_id: uuid.UUID, db: Session) -> None:
-    """Incrementa el contador de generaciones del mes actual."""
+    """
+    Incrementa el contador de generaciones del mes actual de forma atómica.
+    Usa INSERT ... ON CONFLICT DO UPDATE para evitar race conditions.
+    """
     periodo = datetime.utcnow().strftime("%Y-%m")
-    usage = (
-        db.query(UsageTracking)
-        .filter(UsageTracking.user_id == user_id, UsageTracking.periodo == periodo)
-        .first()
+    stmt = (
+        pg_insert(UsageTracking)
+        .values(
+            user_id=user_id,
+            periodo=periodo,
+            generaciones_count=1,
+            tokens_consumidos=0,
+        )
+        .on_conflict_do_update(
+            constraint="uq_usage_user_periodo",
+            set_={"generaciones_count": UsageTracking.generaciones_count + 1},
+        )
     )
-    if usage:
-        usage.generaciones_count += 1
-    else:
-        usage = UsageTracking(user_id=user_id, periodo=periodo, generaciones_count=1)
-        db.add(usage)
+    db.execute(stmt)
     db.commit()
 
 
@@ -70,7 +79,17 @@ def _lanzar_tarea(tipo: str, gen: Generation, plan: str, db: Session) -> None:
     db.commit()
 
 
-def _validate_files(archivos: list, user_id: uuid.UUID, db: Session) -> None:
+def _validate_files(archivos: list, user_id: uuid.UUID, db: Session, plan: str = "free") -> None:
+    limits = get_limits(plan)
+    if len(archivos) > limits.max_archivos_por_generacion:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "files_limit",
+                "message": f"Tu plan permite hasta {limits.max_archivos_por_generacion} archivos "
+                           f"por generación. Actualizá a Pro para usar hasta 10.",
+            },
+        )
     for file_id_str in archivos:
         try:
             file_id = uuid.UUID(file_id_str)
@@ -85,15 +104,17 @@ def _validate_files(archivos: list, user_id: uuid.UUID, db: Session) -> None:
 
 @router.post("/presentacion", status_code=202)
 def crear_presentacion(
+    request: Request,
     req: PresentacionRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    security_service.enforce_rate_limit(str(current_user.id), "generate")
     plan = get_user_plan(current_user)
     validar_limite_mensual(current_user.id, datetime.utcnow().strftime("%Y-%m"), _get_uso_mes(current_user.id, db), plan)
     validar_cantidad_slides(req.cantidad_slides, plan)
     validar_dificultad(req.dificultad, plan)
-    _validate_files(req.archivos_fuente, current_user.id, db)
+    _validate_files(req.archivos_fuente, current_user.id, db, plan)
 
     gen = Generation(
         user_id=current_user.id,
@@ -121,14 +142,16 @@ def crear_presentacion(
 
 @router.post("/actividad", status_code=202)
 def crear_actividad(
+    request: Request,
     req: ActividadRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    security_service.enforce_rate_limit(str(current_user.id), "generate")
     plan = get_user_plan(current_user)
     validar_limite_mensual(current_user.id, datetime.utcnow().strftime("%Y-%m"), _get_uso_mes(current_user.id, db), plan)
     validar_dificultad(req.dificultad, plan)
-    _validate_files(req.archivos_fuente, current_user.id, db)
+    _validate_files(req.archivos_fuente, current_user.id, db, plan)
 
     gen = Generation(
         user_id=current_user.id,
@@ -156,14 +179,16 @@ def crear_actividad(
 
 @router.post("/evaluacion", status_code=202)
 def crear_evaluacion(
+    request: Request,
     req: EvaluacionRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    security_service.enforce_rate_limit(str(current_user.id), "generate")
     plan = get_user_plan(current_user)
     validar_limite_mensual(current_user.id, datetime.utcnow().strftime("%Y-%m"), _get_uso_mes(current_user.id, db), plan)
     validar_cantidad_preguntas(req.cantidad_preguntas, plan)
-    _validate_files(req.archivos_fuente, current_user.id, db)
+    _validate_files(req.archivos_fuente, current_user.id, db, plan)
 
     gen = Generation(
         user_id=current_user.id,
@@ -190,16 +215,18 @@ def crear_evaluacion(
 
 @router.post("/cuestionario", status_code=202)
 def crear_cuestionario(
+    request: Request,
     req: CuestionarioRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    security_service.enforce_rate_limit(str(current_user.id), "generate")
     plan = get_user_plan(current_user)
     validar_limite_mensual(current_user.id, datetime.utcnow().strftime("%Y-%m"), _get_uso_mes(current_user.id, db), plan)
     validar_dificultad(req.dificultad, plan)
     validar_cantidad_preguntas(req.cantidad_preguntas, plan)
     validar_plantilla(req.plantilla_id, plan, TEMPLATES)
-    _validate_files(req.archivos_fuente, current_user.id, db)
+    _validate_files(req.archivos_fuente, current_user.id, db, plan)
 
     gen = Generation(
         user_id=current_user.id,
@@ -230,17 +257,19 @@ def crear_cuestionario(
 
 @router.post("/examen", status_code=202)
 def crear_examen(
+    request: Request,
     req: ExamenRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    security_service.enforce_rate_limit(str(current_user.id), "generate")
     plan = get_user_plan(current_user)
     validar_tipo_generacion("examen", plan)
     validar_limite_mensual(current_user.id, datetime.utcnow().strftime("%Y-%m"), _get_uso_mes(current_user.id, db), plan)
     validar_dificultad(req.dificultad, plan)
     validar_cantidad_preguntas(req.cantidad_preguntas, plan)
     validar_plantilla(req.plantilla_id, plan, TEMPLATES)
-    _validate_files(req.archivos_fuente, current_user.id, db)
+    _validate_files(req.archivos_fuente, current_user.id, db, plan)
 
     gen = Generation(
         user_id=current_user.id,
@@ -271,10 +300,12 @@ def crear_examen(
 
 @router.post("/adaptar-texto", status_code=202)
 def adaptar_texto(
+    request: Request,
     req: AdaptarTextoRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    security_service.enforce_rate_limit(str(current_user.id), "generate")
     plan = get_user_plan(current_user)
     validar_tipo_generacion("texto_adaptado", plan)
     validar_limite_mensual(current_user.id, datetime.utcnow().strftime("%Y-%m"), _get_uso_mes(current_user.id, db), plan)

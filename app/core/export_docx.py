@@ -331,4 +331,74 @@ class DOCXExporter:
         return buffer.getvalue()
 
 
+    def crear_texto_adaptado(self, data: dict) -> bytes:
+        """
+        Genera un .docx con el texto adaptado formateado y editable.
+        Incluye vocabulario clave y actividades sugeridas si el LLM los generó.
+        """
+        doc = Document()
+        _configurar_pagina(doc)
+
+        titulo = data.get("titulo", "Texto Adaptado")
+        nivel = data.get("nivel_destino", "")
+
+        titulo_p = doc.add_paragraph(titulo)
+        titulo_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        titulo_p.runs[0].font.bold = True
+        titulo_p.runs[0].font.size = Pt(16)
+        titulo_p.runs[0].font.color.rgb = RGBColor(0x1E, 0x3A, 0x5F)
+
+        if nivel:
+            nivel_p = doc.add_paragraph(f"Nivel educativo: {nivel}")
+            nivel_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            nivel_p.runs[0].font.size = Pt(11)
+            nivel_p.runs[0].font.color.rgb = RGBColor(0x6B, 0x72, 0x80)
+
+        doc.add_paragraph()
+        _agregar_linea_horizontal(doc)
+        doc.add_paragraph()
+
+        # Texto principal
+        texto = data.get("texto_adaptado", data.get("texto", ""))
+        for parrafo in str(texto).split("\n\n"):
+            parrafo = parrafo.strip()
+            if parrafo:
+                p = doc.add_paragraph(parrafo)
+                p.runs[0].font.size = Pt(12)
+
+        # Vocabulario clave
+        vocabulario = data.get("vocabulario_clave", [])
+        if vocabulario:
+            doc.add_paragraph()
+            _agregar_linea_horizontal(doc)
+            doc.add_paragraph()
+            vocab_h = doc.add_paragraph("Vocabulario clave")
+            vocab_h.runs[0].font.bold = True
+            vocab_h.runs[0].font.size = Pt(12)
+            vocab_h.runs[0].font.color.rgb = RGBColor(0x1E, 0x3A, 0x5F)
+            for term in vocabulario:
+                if isinstance(term, dict):
+                    texto_term = f"• {term.get('termino', '')}: {term.get('definicion', '')}"
+                else:
+                    texto_term = f"• {term}"
+                p = doc.add_paragraph(texto_term)
+                p.runs[0].font.size = Pt(11)
+
+        # Actividades sugeridas
+        actividades = data.get("actividades_sugeridas", [])
+        if actividades:
+            doc.add_paragraph()
+            act_h = doc.add_paragraph("Actividades sugeridas")
+            act_h.runs[0].font.bold = True
+            act_h.runs[0].font.size = Pt(12)
+            act_h.runs[0].font.color.rgb = RGBColor(0x1E, 0x3A, 0x5F)
+            for i, act in enumerate(actividades, 1):
+                p = doc.add_paragraph(f"{i}. {act}")
+                p.runs[0].font.size = Pt(11)
+
+        buffer = io.BytesIO()
+        doc.save(buffer)
+        return buffer.getvalue()
+
+
 docx_exporter = DOCXExporter()

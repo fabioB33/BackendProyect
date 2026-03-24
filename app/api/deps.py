@@ -1,19 +1,26 @@
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.models.user import User
 import httpx
 from app.config import settings
+from app.core.security import security_service, get_client_ip
 
 security = HTTPBearer()
 
 
 async def get_current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db),
 ) -> User:
     token = credentials.credentials
+    ip = get_client_ip(request)
+
+    # Verificar rate limit de auth por IP
+    security_service.enforce_rate_limit(ip, "auth_ip")
+
     # Verify with Supabase
     try:
         async with httpx.AsyncClient() as client:
@@ -25,6 +32,8 @@ async def get_current_user(
                 },
             )
         if resp.status_code != 200:
+            # Registrar infracción: token inválido → posible credential stuffing
+            security_service.record_violation(ip, "invalid_token", auto_block_after=10)
             raise HTTPException(status_code=401, detail="Token inválido")
         user_data = resp.json()
         supabase_id = user_data["id"]

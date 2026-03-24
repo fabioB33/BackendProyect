@@ -47,7 +47,12 @@ def extraer_texto_archivo(self, file_id: str):
         db.close()
 
 
-@celery_app.task(bind=True, name="app.tasks.generate_task.generar_contenido")
+@celery_app.task(
+    bind=True,
+    name="app.tasks.generate_task.generar_contenido",
+    time_limit=360,        # kill hard a los 6 min
+    soft_time_limit=300,   # señal suave a los 5 min para cierre graceful
+)
 def generar_contenido(self, generation_id: str):
     """Full pipeline: fetch files, build prompt, call LLM, export file, update DB."""
     from app.db.session import SessionLocal
@@ -187,9 +192,9 @@ def generar_contenido(self, generation_id: str):
             extension = "pdf"
             content_type = "application/pdf"
         elif gen.tipo == "texto_adaptado":
-            output_bytes = pdf_exporter.crear_actividad(resultado, gen.tema)
-            extension = "pdf"
-            content_type = "application/pdf"
+            output_bytes = docx_exporter.crear_texto_adaptado(resultado)
+            extension = "docx"
+            content_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         elif gen.tipo == "cuestionario":
             incluir_clave = config.get("incluir_clave", False)
             output_bytes = docx_exporter.crear_cuestionario(resultado, incluir_clave=incluir_clave)
@@ -217,11 +222,17 @@ def generar_contenido(self, generation_id: str):
         logger.info(f"Generación {generation_id} completada exitosamente ({gen.tipo})")
 
     except Exception as e:
-        logger.error(f"Error en generación {generation_id}: {e}", exc_info=True)
+        from celery.exceptions import SoftTimeLimitExceeded
+        if isinstance(e, SoftTimeLimitExceeded):
+            logger.error(f"Timeout en generación {generation_id}: superó 5 min")
+            error_msg = "La generación tardó demasiado. Intentá con menos contenido o sin archivos adjuntos."
+        else:
+            logger.error(f"Error en generación {generation_id}: {e}", exc_info=True)
+            error_msg = str(e)
         if gen is not None:
             try:
                 gen.estado = "error"
-                gen.error_mensaje = str(e)
+                gen.error_mensaje = error_msg
                 gen.updated_at = datetime.utcnow()
                 db.commit()
             except Exception as commit_err:

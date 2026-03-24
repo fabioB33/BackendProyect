@@ -1,7 +1,7 @@
 import uuid
 import os
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File as FastAPIFile, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File as FastAPIFile, Query
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -10,6 +10,7 @@ from app.models.user import User
 from app.models.file import File
 from app.schemas.file import FileResponse, FileListResponse
 from app.core.storage import storage
+from app.core.security import security_service
 from app.config import settings
 
 router = APIRouter(prefix="/files", tags=["files"])
@@ -42,10 +43,13 @@ def _get_tipo(filename: str, content_type: str) -> str:
 
 @router.post("/upload", response_model=FileResponse, status_code=201)
 async def upload_file(
+    request: Request,
     file: UploadFile = FastAPIFile(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    security_service.enforce_rate_limit(str(current_user.id), "upload")
+
     # Validate file type
     tipo = _get_tipo(file.filename or "unknown", file.content_type or "")
 
